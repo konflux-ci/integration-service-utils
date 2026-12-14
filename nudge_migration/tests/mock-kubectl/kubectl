@@ -9,7 +9,8 @@
 # Fixtures (all optional; a missing one behaves like an empty result):
 #   namespaces.txt    space-separated namespace names
 #   components.json   ComponentList
-#   nudgeconfig.json  single NudgeConfig
+#   nudgeconfig.json  single NudgeConfig (konflux-ci.dev)
+#   appstudio-nudgeconfig.json  legacy appstudio.redhat.com NudgeConfig (optional)
 #   pipelineruns.json PipelineRunList
 #
 # Environment:
@@ -92,6 +93,15 @@ case "$verb" in
         ;;
       components*)
         fixture components.json
+        ;;
+      nudgeconfigs.appstudio*)
+        # Legacy appstudio.redhat.com object: present only when a fixture exists.
+        if [[ -f "$fixture_dir/appstudio-nudgeconfig.json" ]]; then
+          fixture appstudio-nudgeconfig.json
+        else
+          echo 'Error from server (NotFound): nudgeconfigs.appstudio.redhat.com "nudge-config" not found' >&2
+          exit 1
+        fi
         ;;
       nudgeconfigs*|nudgeconfig)
         if [[ "${MOCK_NC_NOT_FOUND:-false}" == "true" ]]; then

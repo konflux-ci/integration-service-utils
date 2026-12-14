@@ -126,10 +126,21 @@ neither read nor written.
 
 When a NudgeConfig already exists in the namespace:
 
-- **Existing entries are never removed or modified** — user-added entries are preserved
+- **Existing entries are never removed** — user-added entries are preserved
 - Only entries from `build-nudges-ref` not already present are added
 - Existing entry modes are preserved (e.g., a user-set `validated` mode stays as-is)
 - New entries are added with `mode: immediate`
+- **Legacy string from/to entries are converted in place** to `{component, version: ""}`
+  (`component/version` is split). Their relationships and modes are kept; the
+  summary reports the number converted. A dry run reports it as "Would CONVERT"
+
+### Legacy appstudio NudgeConfig
+
+If the namespace still has a legacy `nudgeconfigs.appstudio.redhat.com/nudge-config`,
+its relationships are read (read-only) and copied into the `konflux-ci.dev`
+NudgeConfig, whether that object is created or merged into. Modes are kept.
+The legacy object is **never deleted** by the script; remove it by hand once the
+copy is verified. Rollback does not read it.
 
 ### Migration Metadata
 

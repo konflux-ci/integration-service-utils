@@ -5,6 +5,11 @@
 # Reads Component.spec.build-nudges-ref across tenant namespaces and
 # creates or merges NudgeConfig CRDs (ADR-0067 Phase 2).
 #
+# Also converts an outdated NudgeConfig: legacy string from/to entries in the
+# konflux-ci.dev object become {component, version} objects, and the
+# relationships of a legacy appstudio.redhat.com NudgeConfig are copied across.
+# The legacy object is never deleted.
+#
 # --rollback reverses the migration: it deletes a migration-owned NudgeConfig
 # and clears the build-service nudge marker from build PipelineRuns that were
 # skipped during the migration window, so build-service nudges them again
@@ -20,6 +25,9 @@ readonly NUDGE_CONFIG_NAME="nudge-config"
 readonly NUDGE_CONFIG_API_VERSION="konflux-ci.dev/v1beta2"
 readonly NUDGE_CONFIG_RESOURCE="nudgeconfigs.konflux-ci.dev"
 readonly NUDGE_CONFIG_API_GROUP="konflux-ci.dev"
+# The pre-STONEINTG-1787 NudgeConfig. Read-only here: its relationships are
+# copied into the konflux-ci.dev object and the legacy object is never deleted.
+readonly LEGACY_NUDGE_CONFIG_RESOURCE="nudgeconfigs.appstudio.redhat.com"
 
 # NudgeConfig spec.nudges[].from/to are {component, version} objects since
 # STONEINTG-1835. build-nudges-ref carries no version (Application model), so
@@ -70,6 +78,7 @@ EXCLUDED_TOTAL=0
 declare -a TARGET_NAMESPACES=()
 declare -a SUMMARIES=()
 LAST_ADDED_COUNT=0
+LAST_CONVERTED_COUNT=0
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -265,9 +274,54 @@ check_nudgeconfig_schema() {
 }
 
 # Succeeds when every from/to in the given nudges JSON is a {component,version}
-# object. A legacy string-shape config cannot be merged into safely.
+# object.
 nudges_are_version_aware() {
   echo "$1" | jq -e 'all(.[]; (.from | type) == "object" and (.to | type) == "object")' >/dev/null
+}
+
+# Number of entries in the given nudges JSON whose from or to is a legacy string.
+count_legacy_entries() {
+  echo "$1" | jq '[.[] | select((.from | type) != "object" or (.to | type) != "object")] | length'
+}
+
+# Rewrites every from/to in the given nudges JSON as {component, version}.
+# A legacy "component" becomes version ""; a legacy "component/version" is split
+# (component names cannot contain "/"). Entries that are already objects, and
+# their mode, are left untouched.
+normalize_nudges() {
+  echo "$1" | jq "$JQ_DEFS"'
+    def as_cv:
+      if type == "object" then .
+      else split("/") | { component: .[0], version: (.[1] // "") }
+      end;
+    map(.from |= as_cv | .to |= as_cv)'
+}
+
+# Prints the relationships of the legacy appstudio.redhat.com NudgeConfig of a
+# namespace, converted to the version-aware shape ([] when there is none).
+# Returns 1 only when the read fails for a reason other than "not there".
+fetch_legacy_nudges() {
+  local namespace=$1
+  local kubectl_err legacy_json
+  kubectl_err=$(mktemp)
+  if legacy_json=$(kc get "$LEGACY_NUDGE_CONFIG_RESOURCE" \
+                     "$NUDGE_CONFIG_NAME" -n "$namespace" -o json 2>"$kubectl_err"); then
+    rm -f "$kubectl_err"
+    local nudges
+    nudges=$(echo "$legacy_json" | jq '(.spec.nudges // []) | map(.mode //= "immediate")')
+    normalize_nudges "$nudges"
+    return 0
+  fi
+
+  local err_msg
+  err_msg=$(cat "$kubectl_err")
+  rm -f "$kubectl_err"
+  if grep -qiE "not found|doesn't have a resource type|no matches for kind" <<<"$err_msg"; then
+    echo "[]"
+    return 0
+  fi
+  log_error "Failed to read legacy NudgeConfig in $namespace: $err_msg"
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -320,12 +374,13 @@ build_nudge_config() {
   local namespace=$1
   local nudges_json=$2
 
-  jq -n \
-    --arg ns "$namespace" \
-    --argjson nudges "$nudges_json" \
+  # Large nudge lists are passed as file inputs, never --argjson: an argv
+  # string over ~128 KiB (MAX_ARG_STRLEN) fails with "Argument list too long".
+  jq --arg ns "$namespace" \
     --arg migrated_at "$RUN_TS" \
     --arg api_version "$NUDGE_CONFIG_API_VERSION" \
-    '{
+    -s '.[0] as $nudges |
+    {
       apiVersion: $api_version,
       kind: "NudgeConfig",
       metadata: {
@@ -339,7 +394,7 @@ build_nudge_config() {
         }
       },
       spec: { nudges: $nudges }
-    }'
+    }' <(printf '%s' "$nudges_json")
 }
 
 # ---------------------------------------------------------------------------
@@ -350,14 +405,13 @@ merge_nudges() {
   local existing_json=$1
   local incoming_json=$2
 
-  jq -n \
-    --argjson existing "$existing_json" \
-    --argjson incoming "$incoming_json" \
+  jq -s \
     "$JQ_DEFS"'
+    .[0] as $existing | .[1] as $incoming |
     ($existing | map("\(.from | cv)->\(.to | cv)")) as $keys |
     ($incoming | map(select("\(.from | cv)->\(.to | cv)" | IN($keys[]) | not))) as $new |
     { merged: ($existing + $new), added: ($new | length) }
-    '
+    ' <(printf '%s' "$existing_json") <(printf '%s' "$incoming_json")
 }
 
 # ---------------------------------------------------------------------------
@@ -458,23 +512,23 @@ update_nudge_config() {
     fi
     rm -f "$kubectl_err"
 
-    local existing_nudges
+    # Legacy string from/to entries are converted in place; their relationships
+    # are kept as they are.
+    local existing_nudges legacy_entries normalized
     existing_nudges=$(echo "$existing" | jq '.spec.nudges // []')
-
-    if ! nudges_are_version_aware "$existing_nudges"; then
-      log_error "Existing NudgeConfig in $namespace has legacy string from/to entries — remove it first"
-      return 1
-    fi
+    legacy_entries=$(count_legacy_entries "$existing_nudges")
+    normalized=$(normalize_nudges "$existing_nudges")
 
     local merge_result
-    merge_result=$(merge_nudges "$existing_nudges" "$incoming_json")
+    merge_result=$(merge_nudges "$normalized" "$incoming_json")
 
     local added
     added=$(echo "$merge_result" | jq '.added')
 
-    if [[ "$added" -eq 0 ]]; then
+    if [[ "$added" -eq 0 && "$legacy_entries" -eq 0 ]]; then
       log_info "All relationships already present in $namespace, nothing to update"
       LAST_ADDED_COUNT=0
+      LAST_CONVERTED_COUNT=0
       return 0
     fi
 
@@ -494,10 +548,10 @@ update_nudge_config() {
     fi
 
     local updated
-    updated=$(echo "$existing" | jq \
-      --argjson nudges "$merged" \
+    updated=$(jq -s \
       --arg migrated_at "$RUN_TS" \
       '
+      .[1] as $nudges | .[0] |
       .spec.nudges = $nudges |
       (.metadata.annotations // {}) as $a |
       .metadata.labels = ((.metadata.labels // {}) + {"nudging.konflux-ci.dev/owner": "build-service"}) |
@@ -508,12 +562,13 @@ update_nudge_config() {
         "nudging.konflux-ci.dev/migrated-action":
           (if $a["nudging.konflux-ci.dev/migrated-action"] == "created" then "created" else "merged" end)
       })
-      ')
+      ' <(printf '%s' "$existing") <(printf '%s' "$merged"))
 
     local output
     if output=$(echo "$updated" | kc replace -f - 2>&1); then
-      log_info "Updated NudgeConfig in $namespace ($added new entries)"
+      log_info "Updated NudgeConfig in $namespace ($added new entries, $legacy_entries legacy entries converted)"
       LAST_ADDED_COUNT=$added
+      LAST_CONVERTED_COUNT=$legacy_entries
       return 0
     fi
 
@@ -571,7 +626,19 @@ migrate_namespace() {
   local total_found
   total_found=$(echo "$raw_relationships" | jq 'length')
 
-  if [[ "$total_found" -eq 0 ]]; then
+  # ---- legacy appstudio NudgeConfig: its relationships are copied across ----
+  local legacy_nudges
+  if ! legacy_nudges=$(fetch_legacy_nudges "$namespace"); then
+    SUMMARIES+=("$namespace|error|$total_found|0|Failed to read legacy NudgeConfig")
+    return
+  fi
+  local legacy_count
+  legacy_count=$(echo "$legacy_nudges" | jq 'length')
+  if [[ "$legacy_count" -gt 0 ]]; then
+    log_info "Found $legacy_count relationship(s) in legacy $LEGACY_NUDGE_CONFIG_RESOURCE/$NUDGE_CONFIG_NAME in $namespace; copying them"
+  fi
+
+  if [[ "$total_found" -eq 0 && "$legacy_count" -eq 0 ]]; then
     log_info "No build-nudges-ref entries in $namespace, skipping"
     SUMMARIES+=("$namespace|skipped|0|0|No build-nudges-ref entries")
     return
@@ -580,8 +647,9 @@ migrate_namespace() {
   # ---- filter ----
   local self_count dangling_count
   self_count=$(echo "$raw_relationships" | jq '[.[] | select(.from.component == .to.component)] | length')
-  dangling_count=$(echo "$raw_relationships" | jq --argjson names "$existing_names" \
-    '[.[] | select(.from.component != .to.component) | select(.to.component | IN($names[]) | not)] | length')
+  dangling_count=$(jq -s '.[1] as $names | .[0] |
+    [.[] | select(.from.component != .to.component) | select(.to.component | IN($names[]) | not)] | length' \
+    <(printf '%s' "$raw_relationships") <(printf '%s' "$existing_names"))
 
   if (( self_count > 0 )); then
     log_warn "Filtered $self_count self-nudge(s) in $namespace"
@@ -589,20 +657,25 @@ migrate_namespace() {
   if (( dangling_count > 0 )); then
     while IFS= read -r line; do
       log_warn "Filtered dangling reference in $namespace: $line"
-    done < <(echo "$raw_relationships" | jq -r --argjson names "$existing_names" \
-      '.[] | select(.from.component != .to.component) | select(.to.component | IN($names[]) | not) | "\(.from.component) → \(.to.component)"')
+    done < <(jq -sr '.[1] as $names | .[0][] |
+      select(.from.component != .to.component) | select(.to.component | IN($names[]) | not) | "\(.from.component) → \(.to.component)"' \
+      <(printf '%s' "$raw_relationships") <(printf '%s' "$existing_names"))
   fi
 
   local filtered
-  filtered=$(echo "$raw_relationships" | jq --argjson names "$existing_names" '
+  filtered=$(jq -s '.[1] as $names | .[0] |
     map(select(.from.component != .to.component)) |
     map(select(.to.component | IN($names[]))) |
     unique_by("\(.from.component)->\(.to.component)") |
     map(. + { mode: "immediate" })
-  ')
+  ' <(printf '%s' "$raw_relationships") <(printf '%s' "$existing_names"))
+
+  # Legacy entries go first so their mode wins over the immediate default.
+  local incoming
+  incoming=$(merge_nudges "$legacy_nudges" "$filtered" | jq '.merged')
 
   local nudge_count
-  nudge_count=$(echo "$filtered" | jq 'length')
+  nudge_count=$(echo "$incoming" | jq 'length')
 
   if [[ "$nudge_count" -eq 0 ]]; then
     log_info "All $total_found relationships in $namespace were filtered out, skipping"
@@ -617,7 +690,7 @@ migrate_namespace() {
     return
   fi
 
-  if ! detect_cycles "$filtered"; then
+  if ! detect_cycles "$incoming"; then
     log_error "Cycle detected in nudge graph for $namespace, skipping"
     SUMMARIES+=("$namespace|error|$total_found|0|Cycle detected in graph")
     return
@@ -629,42 +702,46 @@ migrate_namespace() {
   if existing_nc=$(kc get "$NUDGE_CONFIG_RESOURCE" \
                      "$NUDGE_CONFIG_NAME" -n "$namespace" -o json 2>"$nc_err"); then
     rm -f "$nc_err"
-    # NudgeConfig exists → merge
+    # NudgeConfig exists → convert any legacy entries, then merge
     local existing_nudges
     existing_nudges=$(echo "$existing_nc" | jq '.spec.nudges // []')
-
-    if ! nudges_are_version_aware "$existing_nudges"; then
-      log_error "Existing NudgeConfig in $namespace has legacy string from/to entries — remove it first"
-      SUMMARIES+=("$namespace|error|$total_found|0|Existing NudgeConfig has legacy string from/to")
-      return
-    fi
+    local legacy_entries
+    legacy_entries=$(count_legacy_entries "$existing_nudges")
+    local normalized
+    normalized=$(normalize_nudges "$existing_nudges")
 
     local merge_result
-    merge_result=$(merge_nudges "$existing_nudges" "$filtered")
+    merge_result=$(merge_nudges "$normalized" "$incoming")
     local added
     added=$(echo "$merge_result" | jq '.added')
 
-    if [[ "$added" -eq 0 ]]; then
+    if [[ "$added" -eq 0 && "$legacy_entries" -eq 0 ]]; then
       log_info "All relationships already present in $namespace, skipping"
       SUMMARIES+=("$namespace|skipped|$total_found|0|All entries already present")
       return
     fi
 
     if $DRY_RUN; then
-      log_dry "Would UPDATE NudgeConfig in $namespace ($added new entries):"
-      echo "$filtered" | jq -r --argjson existing "$existing_nudges" "$JQ_DEFS"'
-        ($existing | map("\(.from | cv)->\(.to | cv)")) as $keys |
-         .[] | select("\(.from | cv)->\(.to | cv)" | IN($keys[]) | not) |
-         "  + \(.from | cv) → \(.to | cv)"'
-      SUMMARIES+=("$namespace|dry-run:update|$total_found|$added|Would add $added entries")
+      if [[ "$legacy_entries" -gt 0 ]]; then
+        log_dry "Would CONVERT $legacy_entries legacy string from/to entr(y/ies) in NudgeConfig of $namespace to {component, version} objects (relationships kept)"
+      fi
+      if [[ "$added" -gt 0 ]]; then
+        log_dry "Would UPDATE NudgeConfig in $namespace ($added new entries):"
+        jq -sr "$JQ_DEFS"'
+          .[1] as $existing |
+          ($existing | map("\(.from | cv)->\(.to | cv)")) as $keys |
+           .[0][] | select("\(.from | cv)->\(.to | cv)" | IN($keys[]) | not) |
+           "  + \(.from | cv) → \(.to | cv)"' <(printf '%s' "$incoming") <(printf '%s' "$normalized")
+      fi
+      SUMMARIES+=("$namespace|dry-run:update|$total_found|$added|Would convert $legacy_entries and add $added entries")
       return
     fi
 
-    if update_nudge_config "$namespace" "$filtered"; then
-      if [[ "$LAST_ADDED_COUNT" -eq 0 ]]; then
+    if update_nudge_config "$namespace" "$incoming"; then
+      if [[ "$LAST_ADDED_COUNT" -eq 0 && "$LAST_CONVERTED_COUNT" -eq 0 ]]; then
         SUMMARIES+=("$namespace|skipped|$total_found|0|All entries already present")
       else
-        SUMMARIES+=("$namespace|updated|$total_found|$LAST_ADDED_COUNT|Added $LAST_ADDED_COUNT entries")
+        SUMMARIES+=("$namespace|updated|$total_found|$LAST_ADDED_COUNT|Converted $LAST_CONVERTED_COUNT legacy entries; added $LAST_ADDED_COUNT")
       fi
     else
       SUMMARIES+=("$namespace|error|$total_found|0|Update failed")
@@ -683,12 +760,12 @@ migrate_namespace() {
     # NudgeConfig does not exist → create
     if $DRY_RUN; then
       log_dry "Would CREATE NudgeConfig in $namespace with $nudge_count entries:"
-      echo "$filtered" | jq -r "$JQ_DEFS"'.[] | "  + \(.from | cv) → \(.to | cv)"'
+      echo "$incoming" | jq -r "$JQ_DEFS"'.[] | "  + \(.from | cv) → \(.to | cv)"'
       SUMMARIES+=("$namespace|dry-run:create|$total_found|$nudge_count|Would create with $nudge_count entries")
       return
     fi
 
-    if create_nudge_config "$namespace" "$filtered"; then
+    if create_nudge_config "$namespace" "$incoming"; then
       SUMMARIES+=("$namespace|created|$total_found|$LAST_ADDED_COUNT|Created with $LAST_ADDED_COUNT entries")
     else
       SUMMARIES+=("$namespace|error|$total_found|0|Create failed")
@@ -767,12 +844,13 @@ rollback_warn_missing_refs() {
   fi
 
   local missing
-  missing=$(echo "$comps_json" | jq -r --argjson wanted "$components_json" '
+  missing=$(jq -sr '.[1] as $wanted | .[0] |
     [ .items[]
       | .metadata.name as $n
       | select(((.spec["build-nudges-ref"] // []) | length) == 0)
       | select($wanted | index($n))
-      | $n ] | unique | .[]' 2>/dev/null || true)
+      | $n ] | unique | .[]' \
+    <(printf '%s' "$comps_json") <(printf '%s' "$components_json") 2>/dev/null || true)
 
   if [[ -n "$missing" ]]; then
     log_warn "$namespace: these components have no build-nudges-ref, so requeueing" \

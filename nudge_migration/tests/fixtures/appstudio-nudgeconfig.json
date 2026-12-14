@@ -1,0 +1,17 @@
+{
+  "apiVersion": "appstudio.redhat.com/v1beta2",
+  "kind": "NudgeConfig",
+  "metadata": {
+    "name": "nudge-config",
+    "namespace": "tenant-a",
+    "annotations": { "nudging.konflux-ci.dev/migrated-from": "build-nudges-ref" },
+    "labels": { "nudging.konflux-ci.dev/owner": "build-service" },
+    "resourceVersion": "900",
+    "creationTimestamp": "2025-01-01T00:00:00Z"
+  },
+  "spec": {
+    "nudges": [
+      { "from": "comp3", "to": "comp2", "mode": "validated" }
+    ]
+  }
+}

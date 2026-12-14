@@ -55,6 +55,8 @@ use_config() {
 
 use_components() { cp "$FIXTURES/$1" "$FIXTURE_DIR/components.json"; }
 
+use_appstudio_config() { cp "$FIXTURES/appstudio-nudgeconfig.json" "$FIXTURE_DIR/"; }
+
 use_pipelineruns() { cp "$FIXTURES/$1" "$FIXTURE_DIR/pipelineruns.json"; }
 
 run_script() {
@@ -398,10 +400,10 @@ assert_file_contains_json "$written" '.spec.nudges[0].from.version' "" "from.ver
 assert_file_contains_json "$written" '.spec.nudges[0].to.component' "comp2" "to.component"
 assert_file_contains_json "$written" '.spec.nudges[0].to.version' "" "to.version is empty (Application model)"
 assert_file_contains_json "$written" '.spec.nudges[0].mode' "immediate" "mode stays immediate"
-if grep -q 'nudgeconfigs.konflux-ci.dev' "$CASE_DIR/calls.log" && ! grep -q 'nudgeconfigs.appstudio.redhat.com' "$CASE_DIR/calls.log"; then
-  pass "only talks to nudgeconfigs.konflux-ci.dev"
+if grep -q 'nudgeconfigs.konflux-ci.dev' "$CASE_DIR/calls.log" && ! grep -qE '^(create|replace|delete|annotate).*appstudio' "$CASE_DIR/calls.log"; then
+  pass "writes only to nudgeconfigs.konflux-ci.dev (legacy group is read-only)"
 else
-  fail "only talks to nudgeconfigs.konflux-ci.dev"
+  fail "writes only to nudgeconfigs.konflux-ci.dev (legacy group is read-only)"
 fi
 
 begin_case "dry-run prints readable component names"
@@ -477,12 +479,88 @@ run_script --dry-run tenant-a
 assert_rc 1
 assert_output "names the stale schema" "still has string from/to"
 
-begin_case "existing string-shape config is not merged into"
+begin_case "existing string-shape config is converted in place, relationships kept"
 use_config string-shape
 use_components components-new-edge.json
 run_script tenant-a
+assert_rc 0
+written="$FIXTURE_DIR/last-written.json"
+assert_file_contains_json "$written" '.spec.nudges | length' "2" "kept the legacy edge and added the new one"
+assert_file_contains_json "$written" '.spec.nudges[0].from | type' "object" "converted from to an object"
+assert_file_contains_json "$written" '.spec.nudges[0].from.component' "comp1" "kept the from component"
+assert_file_contains_json "$written" '.spec.nudges[0].from.version' "" "from.version is empty"
+assert_file_contains_json "$written" '.spec.nudges[0].to.component' "comp2" "kept the to component"
+assert_file_contains_json "$written" '.spec.nudges[0].mode' "immediate" "kept the mode"
+assert_output "reports the conversion" "1 legacy entries converted"
+assert_call_count "one replace" 1 replace
+
+begin_case "string-shape config with nothing new is still converted"
+use_config string-shape
+run_script tenant-a
+assert_rc 0
+written="$FIXTURE_DIR/last-written.json"
+assert_file_contains_json "$written" '.spec.nudges | length' "1" "kept the single relationship"
+assert_file_contains_json "$written" '.spec.nudges[0].to.component' "comp2" "kept the to component"
+assert_file_contains_json "$written" '.spec.nudges[0].to | type' "object" "converted the to field"
+
+begin_case "dry-run reports the conversion without writing"
+use_config string-shape
+run_script --dry-run tenant-a
+assert_rc 0
 assert_no_writes
-assert_output "tells the operator to remove it first" "legacy string from/to entries"
+assert_output "says it would convert the legacy entry" "Would CONVERT 1 legacy string from/to entr"
+
+begin_case "legacy appstudio relationships are copied into a new konflux-ci.dev config"
+use_config none
+use_appstudio_config
+use_components components-new-edge.json
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true)
+run_script tenant-a
+assert_rc 0
+written="$FIXTURE_DIR/last-written.json"
+assert_file_contains_json "$written" '.spec.nudges | length' "3" "copied the legacy edge next to the build-nudges-ref edges"
+assert_file_contains_json "$written" '[.spec.nudges[] | select(.from.component=="comp3" and .to.component=="comp2") | .mode] | join(",")' "validated" "kept the legacy mode"
+assert_file_contains_json "$written" '[.spec.nudges[] | select(.from.component=="comp3" and .to.component=="comp2") | .to.version] | join(",")' "" "copied edge is version-aware"
+assert_output "says it copied the legacy relationships" "copying them"
+assert_call_count "never deleted the legacy object" 0 delete
+
+begin_case "legacy appstudio relationships are merged into an existing konflux-ci.dev config"
+use_config string-shape
+use_appstudio_config
+use_components components-new-edge.json
+run_script tenant-a
+assert_rc 0
+written="$FIXTURE_DIR/last-written.json"
+assert_file_contains_json "$written" '.spec.nudges | length' "3" "converted the existing edge and added both others"
+assert_file_contains_json "$written" '[.spec.nudges[] | .from | type] | unique | join(",")' "object" "every from is an object"
+assert_call_count "never deleted the legacy object" 0 delete
+
+begin_case "namespace without build-nudges-ref still copies its legacy NudgeConfig"
+use_config none
+use_appstudio_config
+use_components components-no-refs.json
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true)
+run_script tenant-a
+assert_rc 0
+written="$FIXTURE_DIR/last-written.json"
+assert_file_contains_json "$written" '.spec.nudges | length' "1" "wrote the legacy relationship"
+assert_file_contains_json "$written" '.spec.nudges[0].from.component' "comp3" "from is the legacy from"
+
+begin_case "oversized edge list does not hit the argv limit"
+use_config none
+EXTRA_ENV=(MOCK_NC_NOT_FOUND=true)
+# A 1500-component chain (1499 edges, ~155 KiB of JSON): passing it through
+# --argjson used to fail with "Argument list too long" at the ~128 KiB
+# per-argument kernel limit (seen live on rhoai-tenant, 708 edges).
+jq -cn '{apiVersion:"appstudio.redhat.com/v1beta1",kind:"ComponentList",items:[
+  range(1;1501) as $i |
+  {metadata:{name:("big-"+($i|tostring)),namespace:"tenant-a"},
+   spec:(if $i < 1500 then {"build-nudges-ref":[("big-"+($i+1|tostring))]} else {} end)}
+]}' > "$FIXTURE_DIR/components.json"
+run_script --dry-run tenant-a
+assert_rc 0
+assert_no_writes
+assert_output "would create the big edge list" "Would CREATE NudgeConfig in tenant-a with 1499 entries"
 
 begin_case "rollback ignores the schema shape"
 use_config created
